@@ -1,0 +1,162 @@
+{
+  "$comment": [
+    "Camera profiles for animalens-camera. Every number here is a physical or",
+    "measured quantity, not a taste slider -- the ISp blocks below are scaled by",
+    "these. Add a body by copying a block and changing the numbers.",
+    "",
+    "sensor.full_well_e  : photoelectrons per photosite at full saturation",
+    "sensor.read_noise_e : read noise in electrons (input-referred)",
+    "sensor.prnu         : photo-response non-uniformity, fractional sigma",
+    "sensor.adc_bits     : output bit depth of the ISP chain",
+    "optics.aperture_f   : real f-number of the main lens",
+    "optics.vignette_k   : k in a 1/(1+k*r^2)^2 cos-fourth falloff (corner r^2=1)",
+    "optics.ca_px        : lateral CA displacement at the frame corner, in px @ 12MP",
+    "isp.*               : default ISP stage strengths (0..1 unless noted)"
+  ],
+  "profiles": {
+    "iphone_14_pro": {
+      "label": "iPhone 14 Pro (main 24mm, 48MP binned)",
+      "sensor": {
+        "full_well_e": 9000,
+        "base_iso": 64,
+        "read_noise_e": 2.2,
+        "prnu": 0.004,
+        "adc_bits": 8,
+        "mp": 12.19
+      },
+      "optics": {
+        "focal_eq_mm": 24.0,
+        "aperture_f": 1.78,
+        "vignette_k": 0.12,
+        "ca_px": 0.35,
+        "distortion_k1": -0.004
+      },
+      "isp": {
+        "wb_gain": [1.02, 1.0, 0.965],
+        "shadow_lift": 0.30,
+        "contrast": 0.12,
+        "highlight_rolloff": 0.55,
+        "hdr_strength": 0.40,
+        "vibrance": 0.30,
+        "skin_protection": 0.75,
+        "shadow_tint": 0.22,
+        "highlight_warmth": 0.18,
+        "texture": 0.55,
+        "clarity": 0.15,
+        "black_lift": 0.012
+      },
+      "codec": {
+        "quality": 82,
+        "chroma_subsample": true
+      }
+    },
+    "iphone_16_pro": {
+      "label": "iPhone 16 Pro (main 24mm, 48MP binned)",
+      "sensor": {
+        "full_well_e": 10500,
+        "base_iso": 64,
+        "read_noise_e": 1.9,
+        "prnu": 0.0035,
+        "adc_bits": 8,
+        "mp": 12.19
+      },
+      "optics": {
+        "focal_eq_mm": 24.0,
+        "aperture_f": 1.63,
+        "vignette_k": 0.13,
+        "ca_px": 0.30,
+        "distortion_k1": -0.004
+      },
+      "isp": {
+        "wb_gain": [1.02, 1.0, 0.97],
+        "shadow_lift": 0.28,
+        "contrast": 0.14,
+        "highlight_rolloff": 0.55,
+        "hdr_strength": 0.42,
+        "vibrance": 0.32,
+        "skin_protection": 0.78,
+        "shadow_tint": 0.20,
+        "highlight_warmth": 0.16,
+        "texture": 0.50,
+        "clarity": 0.16,
+        "black_lift": 0.012
+      },
+      "codec": {
+        "quality": 84,
+        "chroma_subsample": true
+      }
+    },
+    "generic_android": {
+      "label": "Generic Android flagship (26mm)",
+      "sensor": {
+        "full_well_e": 7000,
+        "base_iso": 50,
+        "read_noise_e": 3.0,
+        "prnu": 0.006,
+        "adc_bits": 8,
+        "mp": 12.0
+      },
+      "optics": {
+        "focal_eq_mm": 26.0,
+        "aperture_f": 1.8,
+        "vignette_k": 0.16,
+        "ca_px": 0.55,
+        "distortion_k1": -0.006
+      },
+      "isp": {
+        "wb_gain": [1.03, 1.0, 0.95],
+        "shadow_lift": 0.34,
+        "contrast": 0.18,
+        "highlight_rolloff": 0.45,
+        "hdr_strength": 0.35,
+        "vibrance": 0.42,
+        "skin_protection": 0.55,
+        "shadow_tint": 0.18,
+        "highlight_warmth": 0.10,
+        "texture": 0.70,
+        "clarity": 0.22,
+        "black_lift": 0.016
+      },
+      "codec": {
+        "quality": 88,
+        "chroma_subsample": true
+      }
+    },
+    "canon_r5": {
+      "label": "Canon EOS R5 (full frame reference)",
+      "sensor": {
+        "full_well_e": 48000,
+        "base_iso": 100,
+        "read_noise_e": 3.5,
+        "prnu": 0.002,
+        "adc_bits": 8,
+        "mp": 45.0
+      },
+      "optics": {
+        "focal_eq_mm": 50.0,
+        "aperture_f": 2.8,
+        "vignette_k": 0.22,
+        "ca_px": 0.9,
+        "distortion_k1": -0.02
+      },
+      "isp": {
+        "wb_gain": [1.0, 1.0, 1.0],
+        "shadow_lift": 0.10,
+        "contrast": 0.16,
+        "highlight_rolloff": 0.30,
+        "hdr_strength": 0.10,
+        "vibrance": 0.15,
+        "skin_protection": 0.40,
+        "shadow_tint": 0.06,
+        "highlight_warmth": 0.05,
+        "texture": 0.30,
+        "clarity": 0.10,
+        "black_lift": 0.004
+      },
+      "codec": {
+        "quality": 92,
+        "chroma_subsample": true
+      }
+    }
+  }
+}
