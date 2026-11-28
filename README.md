@@ -1,4 +1,4 @@
-# animalens-camera
+# AnimaLens-Camera
 
 Deterministic camera + ISP emulation for ComfyUI. One node: **Camera ISP (deterministic)**.
 
