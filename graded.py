@@ -6,10 +6,12 @@ solution to the full-resolution frame, and hands back the render plus a text
 report.
 
 Cost model. Solving never touches the output resolution: the proxy is
-``grade_size`` when set, otherwise the short side capped at
-``SOLVE_PROXY_MAX``. Eight bisection steps per broken metric, two rounds, so a
-frame with four broken metrics costs ~30 proxy renders -- under two seconds at
-768px on CPU. The final frame is rendered once, at full resolution.
+``grade_size`` when set, otherwise the frame's own short side clamped between
+``SOLVE_PROXY_MIN`` and ``SOLVE_PROXY_MAX`` -- clamped from above only, since
+upscaling a 32px input to 384px would grade invented pixels. Ten proxy renders
+per broken metric (state measure, far probe, eight bisection steps), so a frame
+with four broken metrics costs ~40 proxy renders -- a couple of seconds at 768px
+on CPU. The final frame is rendered once, at full resolution.
 """
 
 from __future__ import annotations
@@ -109,11 +111,12 @@ class CameraIspGraded(isp.CameraIsp):
         auto_grade=False,
         grade_size=0,
     ):
-        notes = []
-        try:
-            bands, notes = grade.normalise_bands(grade.load_bands(bands_json))
-        except (ValueError, json.JSONDecodeError) as exc:
-            # A typo in the band block must not cost the render; say so instead.
+        def ungraded(message):
+            """Render normally and explain why there is no grade.
+
+            Every early exit goes through here: a broken band block or a missing
+            evaluator must cost the report, never the image.
+            """
             out = isp.render(
                 image,
                 profile=profile,
@@ -128,31 +131,28 @@ class CameraIspGraded(isp.CameraIsp):
                 depth_map=depth_map,
                 render_mp=render_mp,
             )
-            return (
-                out,
-                f"Camera ISP grade -- DISABLED\nband configuration rejected: {exc}",
-            )
+            return (out, f"Camera ISP grade -- DISABLED\n{message}")
+
+        try:
+            bands, notes = grade.normalise_bands(grade.load_bands(bands_json))
+        except (ValueError, TypeError, OverflowError, json.JSONDecodeError) as exc:
+            return ungraded(f"band configuration rejected: {exc}")
 
         module = grade.evaluator_module()
         if module is None:
-            out = isp.render(
-                image,
-                profile=profile,
-                mode=mode,
-                iso=iso,
-                exposure_ev=exposure_ev,
-                aperture=aperture,
-                focus=focus,
-                style=style,
-                seed=seed,
-                strength=strength,
-                depth_map=depth_map,
-                render_mp=render_mp,
+            return ungraded(
+                "candid_evaluator is not importable; the render is ungraded."
             )
-            return (
-                out,
-                "Camera ISP grade -- DISABLED\n"
-                "candid_evaluator is not importable; the render is ungraded.",
+        missing = [
+            name
+            for name in ("_score_metrics", "_merge_config")
+            if getattr(module, name, None) is None
+        ]
+        if missing:
+            # An older or edited evaluator: measuring may work, pricing does
+            # not. Say so rather than raising out of the node.
+            return ungraded(
+                f"candid_evaluator has no {', '.join(missing)}; the render is ungraded."
             )
 
         src = image
@@ -184,11 +184,17 @@ class CameraIspGraded(isp.CameraIsp):
                     used_proxy,
                     params,
                     depth_map,
+                    strength,
                 )
                 return module.measure(rgb)
 
             base = isp.resolve_isp(profile, style)
-            solved, solve_log, _ = grade.solve(measure_at, bands, base)
+            solved, solve_log, _ = grade.solve(
+                measure_at,
+                bands,
+                base,
+                min_skin=_skin_threshold(module),
+            )
             overrides = {
                 key: value
                 for key, value in solved.items()
@@ -228,6 +234,7 @@ class CameraIspGraded(isp.CameraIsp):
                 int(grade_size),
                 overrides,
                 depth_map,
+                strength,
             )
             scale = f"{int(grade_size)}px proxy"
         else:
@@ -269,6 +276,7 @@ class CameraIspGraded(isp.CameraIsp):
         size,
         params,
         depth_map,
+        strength=1.0,
     ):
         """Render ``src`` at a short side of ``size`` for measurement.
 
@@ -276,6 +284,10 @@ class CameraIspGraded(isp.CameraIsp):
         sharpening radius and 8x8 codec blocks all land at the proxy's pixel
         grid -- the same thing ``render_mp`` does in reverse. A downsampled
         output would average the grain away and score every frame clean.
+
+        ``strength`` is passed through: grading a full-strength render of an
+        image the node will deliver at 60% strength would describe pixels the
+        user never sees.
         """
         h, w = int(src.shape[1]), int(src.shape[2])
         small = src
@@ -312,7 +324,7 @@ class CameraIspGraded(isp.CameraIsp):
             focus=focus,
             style=style,
             seed=seed,
-            strength=1.0,
+            strength=float(strength),
             depth_map=depth,
             render_mp=0.0,
             isp_overrides=params,
@@ -324,8 +336,21 @@ def _resolve_float(value):
     """Compare ISP parameters without tripping over ints, str or missing keys."""
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _skin_threshold(module):
+    """The evaluator's own skin gate, coerced defensively.
+
+    The node must not care whether the constant exists, is None, or is a string:
+    a malformed constant degrades to the evaluator's documented default rather
+    than raising out of a render.
+    """
+    try:
+        return float(getattr(module, "SKIN_MIN_FRACTION", 0.005))
+    except (TypeError, ValueError, OverflowError):
+        return 0.005
 
 
 NODE_CLASS_MAPPINGS = {"AnimalensCameraIspGraded": CameraIspGraded}

@@ -263,6 +263,40 @@ def _lateral_ca(x: torch.Tensor, ca_px: float) -> torch.Tensor:
     return torch.cat([out[0], x[:, 1:2], out[1]], dim=1)
 
 
+def _lens_distortion(x: torch.Tensor, k1: float) -> torch.Tensor:
+    """Radial distortion, Brown's first term, in linear light.
+
+    ``k1`` is dimensionless and lives in the same normalised space as
+    ``_radial_r2`` (corner r^2 = 1), so it is a property of the lens and not of
+    the render size. Negative is pincushion -- the corner magnification every
+    profile here carries -- positive is barrel.
+
+    The renderer needs the inverse of the usual forward map: for each output
+    pixel we ask which source radius put it there. ``r_d = r_u(1 + k1 r_u^2)``
+    is fixed-point iterated for ``r_u``; it converges in three passes for the
+    magnitudes a real lens has, and there is nothing to solve at all when the
+    frame is small enough that the displacement is sub-pixel.
+    """
+    if k1 == 0.0:
+        return x
+    n, _, h, w = x.shape
+    yy = torch.linspace(-1.0, 1.0, h, device=x.device, dtype=x.dtype).view(1, h, 1)
+    xx = torch.linspace(-1.0, 1.0, w, device=x.device, dtype=x.dtype).view(1, 1, w)
+    gx = xx.expand(n, h, w)
+    gy = yy.expand(n, h, w)
+
+    rd = torch.sqrt((gx * gx + gy * gy) / 2.0)
+    ru = rd
+    for _ in range(3):
+        ru = rd / (1.0 + k1 * ru * ru).clamp(min=0.2)
+    factor = torch.where(rd > 1e-6, ru / rd.clamp(min=1e-6), torch.ones_like(rd))
+
+    grid = torch.stack((gx * factor, gy * factor), dim=-1)
+    return F.grid_sample(
+        x, grid, mode="bicubic", padding_mode="border", align_corners=False
+    )
+
+
 def _disc_kernel(radius: int, device, dtype) -> torch.Tensor:
     r = int(radius)
     yy, xx = torch.meshgrid(
@@ -318,6 +352,88 @@ def _depth_of_field(
     kernel = _disc_kernel(radius, linear.device, linear.dtype)
     blurred = F.conv2d(linear, kernel, padding=radius, groups=3)
     return torch.lerp(linear, blurred, mask.expand_as(linear))
+
+
+def _lens_flare(linear: torch.Tensor, amount: float, threshold: float) -> torch.Tensor:
+    """Veiling glare: light that strikes the front element and scatters.
+
+    The physical story the model tells is the one that matters downstream: the
+    brightest parts of the scene are lifted out, spread over a broad kernel,
+    and added back over *everything*. That is why a real lens with a window in
+    frame raises its black floor, desaturates the shadows and clips highlights
+    it never received direct light from -- all three are things the grader
+    sees as ``highlight_clip`` and ``color_cast`` moving.
+
+    Scatter is built at three scales rather than as one disc. Aerial haze, the
+    coating's micro-scatter and internal reflections between elements all
+    coexist, and a single radius reads as a hard-edged halo instead of a
+    falloff.
+    """
+    if amount <= 0.0:
+        return linear
+    thr = min(max(threshold, 0.0), 0.95)
+    excess = torch.clamp((_luma(linear) - thr) / (1.0 - thr), 0.0, 1.0)
+    energy = linear * excess
+
+    _, _, h, w = linear.shape
+    short = min(h, w)
+    scales = (
+        (max(1, short // 16), 1.0),
+        (max(2, short // 4), 0.70),
+        (max(3, short), 0.55),
+    )
+    glow = torch.zeros_like(linear)
+    total = 0.0
+    for radius, weight in scales:
+        glow = glow + weight * _smooth(energy, radius)
+        total += weight
+    glow = glow / total
+
+    tint = torch.tensor((1.0, 0.97, 0.92), device=linear.device, dtype=linear.dtype)
+    return linear + amount * glow * tint.view(1, 3, 1, 1)
+
+
+def _motion_blur(x: torch.Tensor, px: float, angle_deg: float) -> torch.Tensor:
+    """Shutter integration along a straight line.
+
+    ``px`` is a path length at the 12MP reference, so a half-pixel handheld
+    smear at capture resolution is invisible in a 1024px preview -- which is
+    correct: it is below the sampling limit there. Uniform taps are used
+    because a mechanical shutter averages the scene uniformly across the
+    exposure; the sub-pixel weights fall out of the bilinear sampling rather
+    than from a kernel.
+    """
+    if px <= 0.0:
+        return x
+    n, _, h, w = x.shape
+    length = px * math.sqrt((h * w) / _REF_PIXELS)
+    if length < 0.25:
+        return x
+
+    taps = max(3, min(33, (int(math.ceil(length)) * 2) | 1))
+    th = math.radians(angle_deg)
+    # One pixel is 2/w (or 2/h) wide in grid_sample's normalised frame.
+    step_x = math.cos(th) * length * 2.0 / w
+    step_y = math.sin(th) * length * 2.0 / h
+
+    base_y = torch.linspace(-1.0, 1.0, h, device=x.device, dtype=x.dtype)
+    base_x = torch.linspace(-1.0, 1.0, w, device=x.device, dtype=x.dtype)
+    base_x = base_x.view(1, 1, w).expand(n, h, w)
+    base_y = base_y.view(1, h, 1).expand(n, h, w)
+
+    acc = torch.zeros_like(x)
+    for t in torch.linspace(-0.5, 0.5, taps, device=x.device, dtype=x.dtype):
+        grid = torch.stack(
+            (
+                base_x + float(t) * step_x,
+                base_y + float(t) * step_y,
+            ),
+            dim=-1,
+        )
+        acc = acc + F.grid_sample(
+            x, grid, mode="bilinear", padding_mode="border", align_corners=False
+        )
+    return acc / taps
 
 
 # ---------------------------------------------------------------------------
@@ -783,8 +899,21 @@ def render(
         floor = 1.0 if mode == "portrait" else 1.2
         linear = _depth_of_field(linear, d, f_number, focus, floor=floor)
 
+    linear = _lens_distortion(linear, float(optics.get("distortion_k1", 0.0)))
     linear = _lateral_ca(linear, float(optics["ca_px"]))
     linear = _vignette(linear, float(optics["vignette_k"]))
+    # Scatter arrives after the falloff it partly fills back in, and the shutter
+    # averages whatever the sensor finally saw, so both of these sit last.
+    linear = _lens_flare(
+        linear,
+        float(optics.get("flare_amount", 0.0)),
+        float(optics.get("flare_threshold", 0.72)),
+    )
+    linear = _motion_blur(
+        linear,
+        float(optics.get("motion_blur_px", 0.0)),
+        float(optics.get("motion_blur_angle", 0.0)),
+    )
 
     # --- ISP ---------------------------------------------------------------
     if do_isp:

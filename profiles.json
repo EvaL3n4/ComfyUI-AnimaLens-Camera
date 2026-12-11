@@ -11,6 +11,11 @@
     "optics.aperture_f   : real f-number of the main lens",
     "optics.vignette_k   : k in a 1/(1+k*r^2)^2 cos-fourth falloff (corner r^2=1)",
     "optics.ca_px        : lateral CA displacement at the frame corner, in px @ 12MP",
+    "optics.distortion_k1: Brown radial term; negative pincushion, positive barrel",
+    "optics.flare_amount : veiling glare gain on the scattered highlight energy",
+    "optics.flare_threshold: linear luminance above which a pixel seeds glare",
+    "optics.motion_blur_px: handheld shutter path length, in px @ 12MP",
+    "optics.motion_blur_angle: shutter path direction, degrees clockwise from +x",
     "isp.*               : default ISP stage strengths (0..1 unless noted)"
   ],
   "profiles": {
@@ -29,7 +34,11 @@
         "aperture_f": 1.78,
         "vignette_k": 0.12,
         "ca_px": 0.35,
-        "distortion_k1": -0.004
+        "distortion_k1": -0.004,
+        "flare_amount": 0.10,
+        "flare_threshold": 0.72,
+        "motion_blur_px": 0.5,
+        "motion_blur_angle": 12.0
       },
       "isp": {
         "wb_gain": [1.02, 1.0, 0.965],
@@ -65,7 +74,11 @@
         "aperture_f": 1.63,
         "vignette_k": 0.13,
         "ca_px": 0.30,
-        "distortion_k1": -0.004
+        "distortion_k1": -0.004,
+        "flare_amount": 0.09,
+        "flare_threshold": 0.72,
+        "motion_blur_px": 0.45,
+        "motion_blur_angle": 12.0
       },
       "isp": {
         "wb_gain": [1.02, 1.0, 0.97],
@@ -101,7 +114,11 @@
         "aperture_f": 1.8,
         "vignette_k": 0.16,
         "ca_px": 0.55,
-        "distortion_k1": -0.006
+        "distortion_k1": -0.006,
+        "flare_amount": 0.14,
+        "flare_threshold": 0.70,
+        "motion_blur_px": 0.8,
+        "motion_blur_angle": 18.0
       },
       "isp": {
         "wb_gain": [1.03, 1.0, 0.95],
@@ -137,7 +154,11 @@
         "aperture_f": 2.8,
         "vignette_k": 0.22,
         "ca_px": 0.9,
-        "distortion_k1": -0.02
+        "distortion_k1": -0.02,
+        "flare_amount": 0.07,
+        "flare_threshold": 0.75,
+        "motion_blur_px": 0.25,
+        "motion_blur_angle": 8.0
       },
       "isp": {
         "wb_gain": [1.0, 1.0, 1.0],

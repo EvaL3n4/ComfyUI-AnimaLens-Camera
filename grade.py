@@ -218,7 +218,14 @@ def normalise_bands(bands):
             raise ValueError(
                 f"band {key!r} must be [good_lo, good_hi, soft_lo, soft_hi], got {band!r}"
             )
-        lo, hi, soft_lo, soft_hi = (float(v) for v in band)
+        try:
+            lo, hi, soft_lo, soft_hi = (float(v) for v in band)
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError is float() on an oversized JSON integer -- just as
+            # much a typo as a null is.
+            raise ValueError(
+                f"band {key!r} must be four numbers, got {band!r}"
+            ) from None
         if not all(math.isfinite(v) for v in (lo, hi, soft_lo, soft_hi)):
             raise ValueError(f"band {key!r} contains a non-finite value")
         if hi < lo:
@@ -310,25 +317,41 @@ def _reaches_edge(value, need, band):
     return value <= hi - 0.02 * soft_hi
 
 
+def _reaches_soft_edge(value, need, band):
+    """Does the metric at least earn partial band credit?
+
+    Outside the soft width the band score is 0, so a parameter move that stops
+    there buys nothing and only distorts the frame. Used to decide whether a
+    bound-limited solve is worth applying at all.
+    """
+    lo, hi, soft_lo, soft_hi = band
+    if need > 0:
+        return value >= lo - soft_lo
+    return value <= hi + soft_hi
+
+
 def _solve_one(measure_at, params, key, band, bounds, iters, log):
     """Bisect one metric's owning parameter to the nearest band edge.
 
-    Returns ``(value, status, need)`` where ``need`` is the direction the metric
-    had to move (+1 up, -1 down) so the caller can freeze the parameter on the
-    correct side. ``measure_at(params)`` returns the full metric dict.
+    Returns ``(param, value, status, freeze_up)``. ``freeze_up`` says which way
+    the parameter had to travel, so the caller can freeze it on the correct side
+    for a later metric that shares it. ``measure_at(params)`` returns the full
+    metric dict.
 
     Owners are tried in order. A metric is assumed monotone in its parameter
     over ``bounds`` -- that is the whole ownership contract -- so bisection is
     exact to the iteration count, and the accepted value is the *closest* one
-    inside the band rather than the middle of it. When every owner saturates at
-    its bound, the deepest move is returned and reported as ``bound``: half a
-    fix beats none, and the report says it is half a fix.
+    inside the band rather than the middle of it.
+
+    A bound-limited move is applied only when it earns partial band credit. If
+    the best the parameter can do still lands outside the soft width, the band
+    score is 0 either way and distorting the frame for it is a pure loss.
     """
     inside, need = _owner_state(measure_at(params)[key], band)
     if inside:
-        return None, None, "in band", 0
+        return None, None, "in band", False
 
-    best = None  # (remaining distance, value, param)
+    best = None  # (remaining distance, value, param, freeze_up)
     for param, direction, bound_lo, bound_hi in PARAM_OWNERS[key]:
         lo = max(bound_lo, bounds.get(param, (bound_lo, bound_hi))[0])
         hi = min(bound_hi, bounds.get(param, (bound_lo, bound_hi))[1])
@@ -361,19 +384,22 @@ def _solve_one(measure_at, params, key, band, bounds, iters, log):
                     good = mid
                 else:
                     bad = mid
-            return param, good, "solved", need
+            return param, good, "solved", rising
 
         remaining = (band[0] - far_value) if need > 0 else (far_value - band[1])
         log.append(
             f"{key}: {param} at its bound ({far:g}) reads {far_value:.5g}, "
             f"still outside [{band[0]:g}, {band[1]:g}]"
         )
+        if not _reaches_soft_edge(far_value, need, band):
+            log.append(f"{key}: {param} buys no partial credit either; left alone")
+            continue
         if best is None or remaining < best[0]:
-            best = (remaining, far, param)
+            best = (remaining, far, param, rising)
 
     if best is None:
-        return None, None, "unreachable", need
-    return best[2], best[1], "bound", need
+        return None, None, "unreachable", False
+    return best[2], best[1], "bound", best[3]
 
 
 def solve(
@@ -382,6 +408,7 @@ def solve(
     base_params,
     iters=8,
     rounds=2,
+    min_skin=0.005,
     verbose=False,
 ):
     """Solve ISP parameters until every owned metric is inside its band.
@@ -393,8 +420,13 @@ def solve(
     - ``frozen`` -- parameter bounds narrowed by a previous solve, so a later
       round cannot undo an earlier defect fix (vibrance owns two metrics)
 
+    ``min_skin`` mirrors the evaluator's own threshold. Below it the evaluator
+    reports ``skin_detail = 0.0`` because there is no skin to measure, and a
+    solver that took that zero at face value would max out ``texture`` on every
+    skinless frame for a metric the score does not even use.
+
     The search is a per-metric bisection, not a joint optimiser, on purpose: it
-    costs ~8 renders per broken metric, it cannot drift far from the profile,
+    costs ~10 renders per broken metric, it cannot drift far from the profile,
     and when it fails it says which bound stopped it.
     """
     params = dict(base_params)
@@ -414,6 +446,9 @@ def solve(
             if key in bands
             and key in metrics
             and not _owner_state(metrics[key], bands[key])[0]
+            and not (
+                key == "skin_detail" and metrics.get("skin_fraction", 0.0) < min_skin
+            )
         ]
         if not broken:
             break
@@ -422,21 +457,27 @@ def solve(
                 f"round {round_index + 1}: "
                 + ", ".join(f"{k} {metrics[k]:.5g}" for k in broken)
             )
+        applied = 0
         for key in broken:
-            param, value, status, need = _solve_one(
+            param, value, status, freeze_up = _solve_one(
                 counted, params, key, bands[key], frozen, iters, log
             )
             if value is None:
                 continue
             params[param] = float(value)
+            applied += 1
             # Freeze the parameter on the side the fix came from, so a later
             # metric sharing it can only move deeper into its own band.
             lo, hi = frozen.get(param, (-math.inf, math.inf))
             log.append(f"{key} {metrics[key]:.5g} -> {param}={value:.4g} ({status})")
-            if need > 0:
+            if freeze_up:
                 frozen[param] = (value, hi)
             else:
                 frozen[param] = (lo, value)
+        if not applied:
+            # Nothing could be moved, so an identical second pass would only
+            # re-render the same probes for the same answer.
+            break
     log.append(f"{calls[0]} proxy renders")
     return params, log, frozen
 

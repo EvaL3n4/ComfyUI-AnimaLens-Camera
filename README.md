@@ -16,7 +16,8 @@ Ordered the way a real camera does it, not the way a filter stack happens to be
 coded:
 
 ```
-lens      lateral CA -> vignette (in linear light)
+lens      depth of field -> radial distortion -> lateral CA -> vignette
+          -> veiling glare -> shutter motion   (all in linear light)
 sensor    Bayer mosaic -> shot + read noise + PRNU -> bilinear demosaic -> ADC
 ISP       white balance -> exposure -> global tone -> local tone map (Durand)
           -> Oklab colour science -> display encode -> two-scale sharpening
@@ -30,6 +31,20 @@ Two consequences of doing it in this order, both of which matter:
   instead of being a flat luminance overlay.
 - **Shot noise is `sqrt(electrons)`**, so it scales with ISO and with signal. It is
   not a constant-strength grain slider.
+
+The lens stages are ordered by when the light actually reaches each one. Distortion
+is geometry and comes before anything that depends on where in the frame it is.
+Glare arrives after the falloff it partly fills back in. The shutter averages
+whatever the lens delivered, so motion is the last thing at the glass. All of it
+happens in linear light, before the tone curve, so a highlight under glare rolls off
+the way a real one does instead of being clipped first and lifted later.
+
+One deliberate deviation from that diagram: `_sensor_chain` is _executed_ after the
+ISP block, on the encoded frame, and converts back to linear internally to mosaic it.
+Noise therefore lands on a display-referred frame rather than on the raw signal the
+tone curve saw. The mosaic, the √electrons shot noise and the demosaic are all
+physically right; the ordering is a shortcut. Moving it would change every existing
+render, so it stands until the sensor stage is rewritten.
 
 ## Why `f/1.78` doesn't mean what it looks like
 
@@ -78,6 +93,59 @@ f/1.4 default here is already more dramatic than a stock iPhone portrait.
 
 In `photo` mode, pass an explicit aperture only when it is physically true — e.g.
 f/1.78 on a close-up subject at ~1 m.
+
+## Lens character: distortion, glare, motion
+
+Three more stages run at the lens, all driven from `optics` in `profiles.json`.
+Nothing on the node turns them on or off; a profile _is_ a camera, and these are
+what the glass does. Set any of them to `0` to remove one.
+
+| Key                 | Unit                      | Meaning                                    |
+| ------------------- | ------------------------- | ------------------------------------------ |
+| `distortion_k1`     | dimensionless             | Brown radial term. Negative is pincushion. |
+| `flare_amount`      | gain on scattered energy  | Veiling glare. `0` is a perfect coating.   |
+| `flare_threshold`   | linear luminance          | What counts as bright enough to scatter.   |
+| `motion_blur_px`    | px of shutter path @ 12MP | Handheld smear. `0` is a tripod.           |
+| `motion_blur_angle` | degrees clockwise from +x | Direction of that smear.                   |
+
+`distortion_k1` and `motion_blur_px` are expressed against the lens and the shutter,
+not the frame, so they scale the same way `ca_px` does: half a pixel at 12MP is
+below the sampling limit in a 1024px preview and correctly does nothing there. The
+shipped defaults are in that regime on purpose — a 0.8 px smear at 12MP is 0.23 px at
+1024², under the 0.25 px no-op gate, so **no built-in profile visibly blurs at preview
+size**. Raise `motion_blur_px` to 6–24 if you want to see the shutter at 1MP.
+
+**Each effect moves a known metric**, which is what makes it safe to add them to a
+pipeline that is being scored. Full renders, one variable at a time, one real photo:
+
+| Change                | `highlight_clip` | `saturation_mean` | `local_contrast` | `color_cast` |
+| --------------------- | ---------------- | ----------------- | ---------------- | ------------ |
+| `flare_amount` 0.10   | +0.023           | −0.083            | −0.002           | −0.013       |
+| `flare_amount` 0.30   | +0.079           | −0.139            | −0.005           | −0.030       |
+| `motion_blur_px` 8    | −0.002           | −0.008            | **−0.014**       | −0.000       |
+| `motion_blur_px` 24   | −0.002           | −0.015            | **−0.020**       | −0.001       |
+| `distortion_k1` −0.02 | −0.001           | +0.003            | +0.000           | +0.000       |
+
+Read that table as a set of regression targets, not as a reason to dial an effect for
+its own score. Glare **lowers** `saturation_mean` and `color_cast` — neutral fog pulls
+the channel means together, so a frame sitting above its cast band drifts back toward
+it while a frame already inside the band gets pushed out the bottom. It costs
+`highlight_clip` on a frame with headroom to spare. Motion blur costs `local_contrast`
+(averaging across an edge) and a smaller but real `saturation_mean` (averaging across a
+colour boundary); motion's saturation loss is more than half its local_contrast loss at
+both lengths measured. Distortion moves nothing, because no metric in this rubric
+measures geometry — it is visible to the eye and invisible to the grader, which is the
+correct outcome for a stage that only warps.
+
+Two notes on where these land in the chain, both measured rather than assumed:
+
+- Glare is added **before** the ISP tone curve, so `highlight_rolloff` gets a say in
+  what survives. How much of the added light ends up as clipping is therefore a
+  function of the profile's rolloff and of how much headroom the frame has: on a frame
+  that barely clips, the added glow is compressed away and `highlight_clip` can even
+  fall slightly. The table's positive rows are a frame that clipped to begin with.
+- Motion blur is applied at the **end** of the lens, after glare, because a shutter
+  averages the frame the lens delivered — the scatter has already happened by then.
 
 ## Inputs
 
@@ -210,10 +278,11 @@ the work.
 ### auto_grade
 
 With `auto_grade` on, the node bisects the ISP parameter that owns each broken
-metric until the metric re-enters its band. Cost: about eight proxy renders per
+metric until the metric re-enters its band. Cost: about ten proxy renders per
 broken metric, over two rounds, plus one full-resolution render. The proxy's
-short side is `grade_size` when set, otherwise the frame's short side capped at
-768px, so the solve never pays for 12MP.
+short side is `grade_size` when set, otherwise the frame's short side clamped
+from above at 768px, so the solve never pays for 12MP and never upscales a small
+input.
 
 Ownership is the whole design:
 
@@ -229,7 +298,11 @@ Ownership is the whole design:
 Bisection targets the near band edge, 2% of the soft width inside it, so the
 answer is the _closest_ legal value rather than a value in the middle of the
 band — and it lands far enough in that a pixel of proxy-vs-final grain will not
-flip it back out.
+flip it back out. A move that cannot reach even the soft edge is not applied at
+all: past that point the band score is 0 either way, so the distortion would be
+pure loss. `skin_detail` is excluded entirely when the frame has no skin mask,
+since the evaluator reports it as 0 there and a solver taking that at face value
+would max out sharpening on every skinless frame.
 
 `grain`, `dof_ratio` and `color_cast` are **never tuned**. Grain belongs to the
 sensor (`iso`, `full_well_e`, `read_noise_e`), `dof_ratio` to the optics
@@ -241,16 +314,21 @@ tuning them would make the node tell a physical lie.
 
 It is not the objective. A handheld night photo legitimately clips highlights and
 smears detail, and every effect worth adding costs points — motion blur lowers
-`local_contrast`, flare raises `highlight_clip` and `color_cast`, hot pixels raise
-`local_contrast`. Read the report as a scoreboard, and the solver as a "get back
-in the band" tool rather than a maximiser.
+`local_contrast`, flare lowers saturation and colour cast while pushing highlights
+toward the clip line, hot pixels raise `local_contrast`. Read the report as a
+scoreboard, and the solver as a "get back in the band" tool rather than a
+maximiser.
 
 ## Adding a camera
 
 `profiles.json` holds one block per body. Every number is physical, not a taste
-slider: `full_well_e`, `read_noise_e`, `prnu`, `adc_bits`, `vignette_k`, `ca_px`.
-Copy a block, change the numbers, and the node picks it up on next boot. Values in
-`isp` are ISP defaults expressed 0..1 and are what the `style` offsets act on.
+slider: `full_well_e`, `read_noise_e`, `prnu`, `adc_bits`, `vignette_k`, `ca_px`,
+`distortion_k1`, `flare_amount`, `motion_blur_px`. Copy a block, change the
+numbers, and the node picks it up on next boot. Values in `isp` are ISP defaults
+expressed 0..1 and are what the `style` offsets act on. The four lens keys a
+profile may omit default to zero, so a hand-written block still renders — but a
+missing key is a stage that silently does nothing, which is what
+`test_new_profiles_carry_the_effects` exists to catch.
 
 ## Honest limits
 
@@ -260,9 +338,20 @@ this does match is its _statistics_ — the contrast curve, the noise spectrum, 
 sharpening profile, and the chroma bandwidth. That is a high ceiling, but it is a
 ceiling.
 
-It also does not model motion blur, rolling shutter, lens flare/ghosting, hot pixels,
-or the per-unit sensor banding some bodies show. Those are additive, not
-prerequisite; a `raw`-mode pass is a clean place to graft them on.
+It does not model rolling shutter, lens ghosts (distinct from glare: the discrete
+aperture-shaped reflections), hot pixels, or the per-unit sensor banding some bodies
+show. Those are additive rather than prerequisite; the lens stage now shows where
+each one lands.
+
+One measurement caveat found while wiring glare and motion in: `candid_evaluator.measure`
+accumulates its per-channel means in float32, and `np.mean(axis=0)` over a wide
+float32 matrix loses precision as the frame grows. At 24MP the three channel means
+come back wrong by up to 10% while the whole-frame mean stays correct, which
+corrupts `color_cast` and nothing else — the isolated same frame reads 0.18 in
+float32 against a true 0.13. Below ~2MP the error is under 1e-4. Since `color_cast`
+is a 0.06-weight metric and the band is wide, this is a real but bounded
+distortion; it is a second reason (grain scale is the first) to calibrate at the
+size you grade at rather than trusting one size's numbers across another.
 
 ## Provenance
 
