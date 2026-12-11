@@ -692,6 +692,17 @@ def _resolve_style(style: str, params: dict) -> dict:
     return out
 
 
+def resolve_isp(profile: str, style: str = "Standard") -> dict:
+    """Resolved ISP parameter dict: profile defaults plus ``style`` offsets.
+
+    Exposed for callers that need to read or vary one parameter (the grading
+    solver) without duplicating the style resolution or the profile layout.
+    """
+    if profile not in PROFILES:
+        raise ValueError(f"unknown profile {profile!r}; have {sorted(PROFILES)}")
+    return _resolve_style(style, dict(PROFILES[profile]["isp"]))
+
+
 def render(
     image: torch.Tensor,
     profile: str = "iphone_14_pro",
@@ -705,8 +716,15 @@ def render(
     strength: float = 1.0,
     depth_map: torch.Tensor | None = None,
     render_mp: float = 0.0,
+    isp_overrides: dict | None = None,
 ) -> torch.Tensor:
-    """Run the full ISP chain. ``image`` is (N,H,W,3) in [0,1]."""
+    """Run the full ISP chain. ``image`` is (N,H,W,3) in [0,1].
+
+    ``isp_overrides`` replaces individual resolved ISP parameters after the
+    profile defaults and the ``style`` offsets have been applied. It exists so
+    the grading solver can vary one knob without reimplementing the pipeline;
+    an override is the *final* value, not an offset.
+    """
     if profile not in PROFILES:
         raise ValueError(f"unknown profile {profile!r}; have {sorted(PROFILES)}")
     if mode not in ("photo", "portrait", "raw"):
@@ -734,6 +752,10 @@ def render(
             n, h, w, _ = src.shape
 
     p = _resolve_style(style, dict(prof["isp"]))
+    if isp_overrides:
+        for key, value in isp_overrides.items():
+            if not key.startswith("_") and key != "wb_gain":
+                p[key] = float(value)
     optics = prof["optics"]
     codec = prof["codec"]
 

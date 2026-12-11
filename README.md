@@ -1,6 +1,8 @@
 # AnimaLens-Camera
 
-Deterministic camera + ISP emulation for ComfyUI. One node: **Camera ISP (deterministic)**.
+Deterministic camera + ISP emulation for ComfyUI. Two nodes: **Camera ISP
+(deterministic)** and **Camera ISP (graded)**, which adds a candid-photo
+scorecard and an optional solver.
 
 Most "camera look" nodes are emulating _film_: halation, pro-mist, atmospheric haze,
 emulsion grain. A phone produces none of those. What makes an iPhone photo look like
@@ -93,6 +95,9 @@ f/1.78 on a close-up subject at ~1 m.
 | `seed`        | Seeds every stochastic stage.                                           |
 | `depth_map`   | Optional. 0 = near, 1 = far. Unlocks DOF and Portrait mode.             |
 
+`Camera ISP (graded)` takes all of these plus `bands_json`, `auto_grade` and
+`grade_size` — see [Grading the result](#grading-the-result).
+
 ### `render_mp` — the one setting people get wrong
 
 ISP artifacts come in two kinds, and only one scales with the image:
@@ -144,6 +149,101 @@ zero-mean Gaussians, so their sum is one Gaussian with the variances added.
 Per-frame seeding means each frame in a batch gets independent grain, and a frame's
 grain depends on its position in the batch. That is the intended behaviour; it stops
 batched generation from stamping one noise field across every frame.
+
+## Grading the result
+
+`Camera ISP (graded)` runs the same pipeline and adds a text report: the render
+scored against a candid-photo rubric, metric by metric, with the solver's
+decisions appended. Everything below happens after the render, so the image is
+identical to the plain node when `auto_grade` is off.
+
+The rubric is `lora-eval/candid_evaluator.py`, the same module the schedule
+sweep and the LoRA AutoTuner use. It measures ten axes — highlight clipping,
+shadow crush, saturation mean and clipping, global and local contrast, grain,
+depth of field, colour cast, skin detail — and prices each against a band. The
+default block is calibrated on the owner's own phone photos.
+
+The module is imported from `sys.path`, `$ANIMALENS_LORA_EVAL`, `/opt/lora-eval`
+(the Modal image), or the sibling `lora-eval/` checkout, in that order. If none
+exist the node still renders and says the grade is disabled.
+
+### The bands are scale-bound
+
+`grain`, `local_contrast` and `skin_detail` are measured on the pixel grid, so a
+band calibrated on 4032px photos does not describe a 1024px render. The same
+photo, measured at two sizes through this module's resampler:
+
+| short side                | `grain` |
+| ------------------------- | ------- |
+| 4032 (capture resolution) | ~0.0060 |
+| 768                       | ~0.0029 |
+
+Two consistent choices, pick one:
+
+- `grade_size = 0` and `render_mp = 12` — grade at capture resolution, against
+  bands calibrated on full-size photos.
+- `grade_size = 768` — grade a 768px proxy render, against bands recalibrated at 768. Costs roughly a tenth of the renders.
+
+```bash
+# bands measured at the size you will grade at; paste into bands_json
+python grade.py --calibrate ~/photos/candid --size 768
+
+# score any image on disk, no ComfyUI needed
+python grade.py --score render.png --size 768
+```
+
+`--size` must match `grade_size`. Without it, photos and renders are measured at
+different scales and the comparison is meaningless.
+
+### Reading the report
+
+`saturation_clip` is a _fraction of clipped pixels_, so its calibrated lower edge
+(the p10 of a mostly-zero population) is meaningless as a minimum and is clamped
+to 0 before scoring — otherwise a perfectly clean render gets docked for being
+clean. `color_cast` keeps its lower edge, because it is a magnitude: real photos
+all carry some drift, so a dead-neutral render legitimately reads low.
+
+Two bands in the default block are wide enough that they only catch disasters:
+`dof_ratio` spans 0.29–3.07 and `color_cast` runs to 0.36. Seven of the ten do
+the work.
+
+### auto_grade
+
+With `auto_grade` on, the node bisects the ISP parameter that owns each broken
+metric until the metric re-enters its band. Cost: about eight proxy renders per
+broken metric, over two rounds, plus one full-resolution render. The proxy's
+short side is `grade_size` when set, otherwise the frame's short side capped at
+768px, so the solve never pays for 12MP.
+
+Ownership is the whole design:
+
+| metric                                | parameter                       | why                                                                       |
+| ------------------------------------- | ------------------------------- | ------------------------------------------------------------------------- |
+| `highlight_clip`                      | `highlight_rolloff`             | the knee is what stops clipping                                           |
+| `shadow_crush`                        | `black_lift`                    | applied last, so it sets the floor exactly                                |
+| `saturation_clip` / `saturation_mean` | `vibrance`                      | opposite edges of one dial                                                |
+| `global_contrast`                     | `contrast`, then `hdr_strength` | the local tone map undoes most of `contrast`; compression is the fallback |
+| `local_contrast`                      | `clarity`                       | 2% band, matches the 5px high-pass                                        |
+| `skin_detail`                         | `texture`                       | it is a sharpness ratio; the only way down is less sharpening             |
+
+Bisection targets the near band edge, 2% of the soft width inside it, so the
+answer is the _closest_ legal value rather than a value in the middle of the
+band — and it lands far enough in that a pixel of proxy-vs-final grain will not
+flip it back out.
+
+`grain`, `dof_ratio` and `color_cast` are **never tuned**. Grain belongs to the
+sensor (`iso`, `full_well_e`, `read_noise_e`), `dof_ratio` to the optics
+(`vignette_k`, `ca_px`), and `color_cast` is sign-blind, so no monotone
+direction exists. The report names the cause instead of moving the knob:
+tuning them would make the node tell a physical lie.
+
+### What the score is not
+
+It is not the objective. A handheld night photo legitimately clips highlights and
+smears detail, and every effect worth adding costs points — motion blur lowers
+`local_contrast`, flare raises `highlight_clip` and `color_cast`, hot pixels raise
+`local_contrast`. Read the report as a scoreboard, and the solver as a "get back
+in the band" tool rather than a maximiser.
 
 ## Adding a camera
 
